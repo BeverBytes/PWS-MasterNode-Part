@@ -13,6 +13,7 @@ DATA_COMMAND = 0x01
 GR_DIAG_COMMAND = 0x02
 ESP_DIAG_COMMAND = 0x03
 MANDELBROT_COMMAND = 0x04
+JULIA_COMMAND = 0x05
 
 
 class Destination(IntEnum):
@@ -157,7 +158,8 @@ class JaevanProtocol:
                 DATA_COMMAND,
                 GR_DIAG_COMMAND,
                 ESP_DIAG_COMMAND,
-                MANDELBROT_COMMAND
+                MANDELBROT_COMMAND,
+                JULIA_COMMAND
             ):
                 self.command = b
                 self.state = ParserState.LENGTH1
