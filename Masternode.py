@@ -3,8 +3,6 @@ import os
 import serial.tools.list_ports
 import time
 import serial
-import math
-import colorsys
 import struct
 import tempfile
 import zlib
@@ -74,7 +72,6 @@ def sendJaevanPacket(serial: serial.Serial, packet: JaevanPacket):
     writebuffer.append(packet.checksumB)
     # Packet fields are bytes. The serializer defaults to 32-bit integers,
     # which would change the packet layout and prevent the device response.
-    print(serialize(writebuffer, int_format="B"))
     serial.write(serialize(writebuffer, int_format="B"))
 
 serialPorts = []
@@ -177,6 +174,7 @@ def startJulia(cReal: float, cImag: float, resolution: int):
     if len(serialPorts) == 0:
         print("No serial ports in cache, scanning...")
         scanComports()
+        print("Done!")
         if len(serialPorts) == 0:
             print("No Graphical Calculators found")
             return
@@ -269,7 +267,6 @@ def startJulia(cReal: float, cImag: float, resolution: int):
                 and activePacket[port] >= 0):
                 responsePackets[port][activePacket[port]] = packet
                 responseReady[port] = True
-                print(f"Received packet on port {port}: {packet}")
         portProtocol.on_packet(receivePacket)
         protocols.append(portProtocol)
 
@@ -460,7 +457,6 @@ def startMandelbrot(resolution: int):
                 and activePacket[port] >= 0):
                 responsePackets[port][activePacket[port]] = packet
                 responseReady[port] = True
-                print(f"Received packet on port {port}: {packet}")
         portProtocol.on_packet(receivePacket)
         protocols.append(portProtocol)
 
