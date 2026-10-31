@@ -361,6 +361,7 @@ def startMandelbrot(resolution: int):
     if len(serialPorts) == 0:
         print("No serial ports in cache, scanning...")
         scanComports()
+        print("Done!")
         if len(serialPorts) == 0:
             print("No Graphical Calculators found")
             return
