@@ -1,3 +1,4 @@
+import numpy as np
 from jaevan import *
 import os
 import serial.tools.list_ports
@@ -6,6 +7,7 @@ import serial
 import struct
 import tempfile
 import zlib
+import heapq
 
 resolution_warn = 100
 
@@ -26,8 +28,6 @@ def handlePacket(p: JaevanPacket):
 
 protocol = JaevanProtocol()
 protocol.on_packet(handlePacket)
-
-import struct
 
 def serialize(data, byteorder="<", int_format="i"):
     fmt = byteorder
@@ -102,7 +102,6 @@ def scanComports():
                 if startTime - time.time() <= -3:
                     timeOut = 0
                 
-pointsPerGR = []
 GRPackets = []
 packetPoints = []
 resultPackets = []
@@ -135,38 +134,103 @@ def createFractalColorPalette():
 
 def reconstructPointValues(responses, pointIndicesPerPacket, pointCount):
     values = bytearray(pointCount)
-    for port, portResponses in enumerate(responses):
-        for packetIndex, response in enumerate(portResponses):
-            if response is None:
-                raise RuntimeError(
-                    f"Missing Mandelbrot response for port {port}, packet {packetIndex}"
-                )
+    for packetIndex, response in enumerate(responses):
+        if response is None:
+            raise RuntimeError(
+                f"Missing fractal response for packet {packetIndex}"
+            )
 
-            data = response.data
-            if isinstance(data, int):
-                data = bytes((data,))
+        data = response.data
+        if isinstance(data, int):
+            data = bytes((data,))
 
-            pointIndices = pointIndicesPerPacket[port][packetIndex]
-            if (
-                len(data) < 2
-                or data[0] != 0xBA
-                or data[1] != len(data) - 2
-                or data[1] != len(pointIndices)
-            ):
-                raise ValueError(
-                    f"Invalid Mandelbrot response for port {port}, packet {packetIndex}: "
-                    f"expected {len(pointIndices)} results, got "
-                    f"{data[1] if len(data) > 1 and data[0] == 0xBA else 'invalid payload'}"
-                )
+        pointIndices = pointIndicesPerPacket[packetIndex]
+        if (
+            len(data) < 2
+            or data[0] != 0xBA
+            or data[1] != len(data) - 2
+            or data[1] != len(pointIndices)
+        ):
+            raise ValueError(
+                f"Invalid fractal response for packet {packetIndex}: "
+                f"expected {len(pointIndices)} results, got "
+                f"{data[1] if len(data) > 1 and data[0] == 0xBA else 'invalid payload'}"
+            )
 
-            for pointIndex, value in zip(pointIndices, data[2:]):
-                values[pointIndex] = value
+        for pointIndex, value in zip(pointIndices, data[2:]):
+            values[pointIndex] = value
 
     return values
 
 
+def sendPacketPool(packets, command):
+    portCount = len(serialPorts)
+    protocols = []
+    responseReady = [False] * portCount
+    activePacket = [-1] * portCount
+    responsePackets = [None] * len(packets)
+
+    for port in range(portCount):
+        portProtocol = JaevanProtocol()
+
+        def receivePacket(packet, port=port):
+            if (
+                packet.command == command
+                and packet.data
+                and packet.data[0] == 0xBA
+                and activePacket[port] >= 0
+            ):
+                responsePackets[activePacket[port]] = packet
+                responseReady[port] = True
+
+        portProtocol.on_packet(receivePacket)
+        protocols.append(portProtocol)
+
+    nextPacket = 0
+    startTime = None
+    for port in range(portCount):
+        if nextPacket < len(packets):
+            activePacket[port] = nextPacket
+            if startTime is None:
+                startTime = time.perf_counter_ns()
+            sendJaevanPacket(serialPorts[port], packets[nextPacket])
+            nextPacket += 1
+
+    completed = 0
+    while completed < len(packets):
+        for port in range(portCount):
+            ser = serialPorts[port]
+            available = ser.in_waiting
+            if available:
+                for value in ser.read(available):
+                    protocols[port].parse_byte(value)
+
+            if responseReady[port]:
+                responseReady[port] = False
+                completed += 1
+                print(
+                    f"\rPacket pool: {completed}/{len(packets)}",
+                    end="",
+                    flush=True
+                )
+                if nextPacket < len(packets):
+                    activePacket[port] = nextPacket
+                    sendJaevanPacket(ser, packets[nextPacket])
+                    nextPacket += 1
+                else:
+                    activePacket[port] = -1
+
+    if packets:
+        print()
+        elapsedMs = (time.perf_counter_ns() - startTime) / 1_000_000
+    else:
+        elapsedMs = 0
+
+    return responsePackets, elapsedMs
+
+
 def startJulia(cReal: float, cImag: float, resolution: int):
-    global points, pointsPerGR, GRPackets, packetPoints, resultPackets
+    global points, GRPackets, packetPoints, resultPackets
     if resolution <= 0:
         print("Resolution must be greater than zero")
         return
@@ -191,27 +255,6 @@ def startJulia(cReal: float, cImag: float, resolution: int):
         for j in range(imagResolution)
     ]
     pointCount = len(points)
-    GRindex = 0
-    GRCount = len(serialPorts)
-    pointsPerGR = []
-    GRPackets = []
-    packetPoints = []
-    pointIndicesPerGR = []
-    for x in range(GRCount):
-        pointsPerGR.append([])
-        GRPackets.append([])
-        packetPoints.append([])
-        pointIndicesPerGR.append([])
-    remainingPoints = pointCount
-    p = 0
-    while (remainingPoints > 0):
-        pointsPerGR[GRindex].append(points[p]) 
-        pointIndicesPerGR[GRindex].append(p)
-        p += 1
-        GRindex += 1
-        if GRindex == GRCount:
-                    GRindex = 0
-        remainingPoints -= 1
     bytesPerPacket = MAX_PAYLOAD - 1 - 4 * 2
     pointsPerPacket = min(
         bytesPerPacket // 8, MAX_MANDELBROT_POINTS_PER_PACKET
@@ -220,86 +263,30 @@ def startJulia(cReal: float, cImag: float, resolution: int):
         print("Packet payload is too small to hold a point")
         return
 
-    GRindex = 0
-    while GRindex < GRCount:
-        index = 0
-        while index < len(pointsPerGR[GRindex]):
-            packetPoints[GRindex].append(
-                pointsPerGR[GRindex][index:index + pointsPerPacket]
-            )
-            index += pointsPerPacket
-        GRindex += 1
-
+    GRPackets = []
     packetPointIndices = []
-    for port in range(len(serialPorts)):
-        packetPointIndices.append([])
-        for packet in range(len(packetPoints[port])):
-            start = packet * pointsPerPacket
-            packetPointIndices[port].append(
-                pointIndicesPerGR[port][start:start + len(packetPoints[port][packet])]
-            )
-            packetPoints[port][packet].insert(0, (cReal, cImag))
-            packetPoints[port][packet].insert(0, len(packetPoints[port][packet]) - 1)
-            packetPoints[port][packet].insert(0, 0xB9)
-            data = bytes(serialize(
-                packetPoints[port][packet], byteorder=">", int_format="B"
-            ))
+    packetPoints = []
+    for start in range(0, pointCount, pointsPerPacket):
+        pointBatch = points[start:start + pointsPerPacket]
+        packetPoints.append(pointBatch)
+        packetPointIndices.append(list(range(start, start + len(pointBatch))))
+        payloadValues = [
+            0xB9,
+            len(pointBatch),
+            (cReal, cImag),
+            *pointBatch
+        ]
+        data = bytes(serialize(
+            payloadValues, byteorder=">", int_format="B"
+        ))
+        checksum = JaevanProtocol.calculate_checksum(protocol, data)
+        GRPackets.append(JaevanPacket(
+            SYNC1, SYNC2, Destination.GR, JULIA_COMMAND,
+            data, checksum.A, checksum.B
+        ))
 
-            GRPackets[port].append(JaevanPacket(
-                SYNC1, SYNC2, Destination.GR, JULIA_COMMAND,
-                data, 0, 0
-            ))
-            CK = JaevanProtocol.calculate_checksum(protocol, data)
-            GRPackets[port][packet].checksumA = CK.A
-            GRPackets[port][packet].checksumB = CK.B
-
-    protocols = []
-    responseReady = [False] * GRCount
-    activePacket = [-1] * GRCount
-    responsePackets = [[None] * len(GRPackets[i]) for i in range(GRCount)]
-
-    for port in range(GRCount):
-        portProtocol = JaevanProtocol()
-        def receivePacket(packet, port=port):
-            if (packet.command == JULIA_COMMAND
-                and packet.data
-                and packet.data[0] == 0xBA
-                and activePacket[port] >= 0):
-                responsePackets[port][activePacket[port]] = packet
-                responseReady[port] = True
-        portProtocol.on_packet(receivePacket)
-        protocols.append(portProtocol)
-
-    # Start every device without waiting for any response.
-    for port in range(GRCount):
-        if GRPackets[port]:
-            activePacket[port] = 0
-            sendJaevanPacket(serialPorts[port], GRPackets[port][0])
-
-    completed = sum(1 for packets in GRPackets if not packets)
-    while completed < GRCount:
-        for port in range(GRCount):
-            ser = serialPorts[port]
-            available = ser.in_waiting
-            if available:
-                for value in ser.read(available):
-                    protocols[port].parse_byte(value)
-
-            if responseReady[port]:
-                responseReady[port] = False
-                nextPacket = activePacket[port] + 1
-                if nextPacket < len(GRPackets[port]):
-                    activePacket[port] = nextPacket
-                    sendJaevanPacket(ser, GRPackets[port][nextPacket])
-                else:
-                    activePacket[port] = -1
-                    completed += 1
-
-    resultPackets = [
-        response
-        for portResponses in responsePackets
-        for response in portResponses
-    ]
+    responsePackets, elapsedMs = sendPacketPool(GRPackets, JULIA_COMMAND)
+    resultPackets = responsePackets
     values = reconstructPointValues(
         responsePackets, packetPointIndices, pointCount
     )
@@ -350,10 +337,11 @@ def startJulia(cReal: float, cImag: float, resolution: int):
         if tempFilename and os.path.exists(tempFilename):
             os.remove(tempFilename)
     print(f"Julia image saved to {os.path.abspath(filename)}")
+    print(f"Elapsed time: {elapsedMs:.2f} ms")
 
 
 def startMandelbrot(resolution: int):
-    global points, pointsPerGR, GRPackets, packetPoints, resultPackets
+    global points, GRPackets, packetPoints, resultPackets
     if resolution <= 0:
         print("Resolution must be greater than zero")
         return
@@ -380,28 +368,6 @@ def startMandelbrot(resolution: int):
         for j in range(imagResolution)
     ]
     pointCount = len(points)
-    GRindex = 0
-    GRCount = len(serialPorts)
-    pointsPerGR = []
-    GRPackets = []
-    packetPoints = []
-    pointIndicesPerGR = []
-    for x in range(GRCount):
-        pointsPerGR.append([])
-        GRPackets.append([])
-        packetPoints.append([])
-        pointIndicesPerGR.append([])
-    remainingPoints = pointCount
-    p = 0
-    while remainingPoints > 0:
-        pointsPerGR[GRindex].append(points[p])
-        pointIndicesPerGR[GRindex].append(p)
-        p += 1
-        GRindex += 1
-        if GRindex == GRCount:
-            GRindex = 0
-        remainingPoints -= 1
-
     bytesPerPacket = MAX_PAYLOAD - 1 - 4 * 2
     pointsPerPacket = min(
         bytesPerPacket // 8, MAX_MANDELBROT_POINTS_PER_PACKET
@@ -410,86 +376,25 @@ def startMandelbrot(resolution: int):
         print("Packet payload is too small to hold a point")
         return
 
-    GRindex = 0
-    while GRindex < GRCount:
-        index = 0
-        while index < len(pointsPerGR[GRindex]):
-            packetPoints[GRindex].append(
-                pointsPerGR[GRindex][index:index + pointsPerPacket]
-            )
-            index += pointsPerPacket
-        GRindex += 1
-
+    GRPackets = []
     packetPointIndices = []
-    for port in range(len(serialPorts)):
-        packetPointIndices.append([])
-        for packet in range(len(packetPoints[port])):
-            start = packet * pointsPerPacket
-            packetPointIndices[port].append(
-                pointIndicesPerGR[port][start:start + len(packetPoints[port][packet])]
-            )
-            packetPoints[port][packet].insert(
-                0, len(packetPoints[port][packet])
-            )
-            packetPoints[port][packet].insert(0, 0xB9)
-            data = bytes(serialize(
-                packetPoints[port][packet], byteorder=">", int_format="B"
-            ))
+    packetPoints = []
+    for start in range(0, pointCount, pointsPerPacket):
+        pointBatch = points[start:start + pointsPerPacket]
+        packetPoints.append(pointBatch)
+        packetPointIndices.append(list(range(start, start + len(pointBatch))))
+        payloadValues = [0xB9, len(pointBatch), *pointBatch]
+        data = bytes(serialize(
+            payloadValues, byteorder=">", int_format="B"
+        ))
+        checksum = JaevanProtocol.calculate_checksum(protocol, data)
+        GRPackets.append(JaevanPacket(
+            SYNC1, SYNC2, Destination.GR, MANDELBROT_COMMAND,
+            data, checksum.A, checksum.B
+        ))
 
-            GRPackets[port].append(JaevanPacket(
-                SYNC1, SYNC2, Destination.GR, MANDELBROT_COMMAND,
-                data, 0, 0
-            ))
-            CK = JaevanProtocol.calculate_checksum(protocol, data)
-            GRPackets[port][packet].checksumA = CK.A
-            GRPackets[port][packet].checksumB = CK.B
-
-    protocols = []
-    responseReady = [False] * GRCount
-    activePacket = [-1] * GRCount
-    responsePackets = [[None] * len(GRPackets[i]) for i in range(GRCount)]
-
-    for port in range(GRCount):
-        portProtocol = JaevanProtocol()
-        def receivePacket(packet, port=port):
-            if (packet.command == MANDELBROT_COMMAND
-                and packet.data
-                and packet.data[0] == 0xBA
-                and activePacket[port] >= 0):
-                responsePackets[port][activePacket[port]] = packet
-                responseReady[port] = True
-        portProtocol.on_packet(receivePacket)
-        protocols.append(portProtocol)
-
-    for port in range(GRCount):
-        if GRPackets[port]:
-            activePacket[port] = 0
-            sendJaevanPacket(serialPorts[port], GRPackets[port][0])
-
-    completed = sum(1 for packets in GRPackets if not packets)
-    while completed < GRCount:
-        for port in range(GRCount):
-            ser = serialPorts[port]
-            available = ser.in_waiting
-            if available:
-                for value in ser.read(available):
-                    protocols[port].parse_byte(value)
-
-            if responseReady[port]:
-                responseReady[port] = False
-                nextPacket = activePacket[port] + 1
-                if nextPacket < len(GRPackets[port]):
-                    activePacket[port] = nextPacket
-                    sendJaevanPacket(ser, GRPackets[port][nextPacket])
-                else:
-                    activePacket[port] = -1
-                    completed += 1
-
-    resultPackets = [
-        response
-        for portResponses in responsePackets
-        for response in portResponses
-    ]
+    responsePackets, elapsedMs = sendPacketPool(GRPackets, MANDELBROT_COMMAND)
+    resultPackets = responsePackets
     values = reconstructPointValues(
         responsePackets, packetPointIndices, pointCount
     )
@@ -540,9 +445,70 @@ def startMandelbrot(resolution: int):
         if tempFilename and os.path.exists(tempFilename):
             os.remove(tempFilename)
     print(f"Mandelbrot image saved to {os.path.abspath(filename)}")
+    print(f"Elapsed time: {elapsedMs:.2f} ms")
+
+MAX_SORT_VALUES_PER_PACKET = 255  # 2 header bytes + 4 * 255 = 1022 <= MAX_PAYLOAD
 
 
+def startMergeSort(count: int):
+    if count <= 0:
+        print("Count must be greater than zero")
+        return
 
+    if len(serialPorts) == 0:
+        print("No serial ports in cache, scanning...")
+        scanComports()
+        print("Done!")
+        if len(serialPorts) == 0:
+            print("No Graphical Calculators found")
+            return
+
+    values = np.random.randint(-1000, 1001, size=count).tolist()
+    print("Unsorted array:")
+    print(values)
+
+    # Spread the array evenly over the nodes (at most 255 values per packet)
+    chunkSize = min(MAX_SORT_VALUES_PER_PACKET, -(-count // len(serialPorts)))
+    chunks = [values[i:i + chunkSize] for i in range(0, count, chunkSize)]
+
+    packets = []
+    for chunk in chunks:
+        data = struct.pack(">BB" + "i" * len(chunk), 0xE1, len(chunk), *chunk)
+        checksum = JaevanProtocol.calculate_checksum(protocol, data)
+        packets.append(JaevanPacket(
+            SYNC1, SYNC2, Destination.GR, MERGESORT_COMMAND,
+            data, checksum.A, checksum.B
+        ))
+
+    # Every node merge sorts its own chunk
+    responses, elapsedMs = sendPacketPool(packets, MERGESORT_COMMAND)
+
+    sortedChunks = []
+    for packetIndex, (chunk, response) in enumerate(zip(chunks, responses)):
+        if response is None:
+            raise RuntimeError(f"Missing merge sort response for packet {packetIndex}")
+        data = response.data
+        if (
+            len(data) < 2
+            or data[0] != 0xBA
+            or data[1] != len(chunk)
+            or len(data) != 2 + 4 * len(chunk)
+        ):
+            raise ValueError(f"Invalid merge sort response for packet {packetIndex}")
+        sortedChunks.append(
+            list(struct.unpack(">" + "i" * data[1], data[2:]))
+        )
+
+    # Final merge step of the merge sort: combine the sorted chunks on the master
+    merged = list(heapq.merge(*sortedChunks))
+
+    print("Sorted array:")
+    print(merged)
+    if merged == sorted(values):
+        print("Verification: OK")
+    else:
+        print("Verification: FAILED")
+    print(f"Nodes used: {len(chunks)}, elapsed time: {elapsedMs:.2f} ms")
 
 
 NewResolution = 0
@@ -564,6 +530,41 @@ def checkResolution(resolution: int) -> int:
     else:
         return 0
 
+def runFlopBench():
+    if len(serialPorts) == 0:
+        print("No serial ports in cache, scanning...")
+        scanComports()
+        print("Done!")
+        if len(serialPorts) == 0:
+            print("No Graphical Calculators found")
+            return
+    data = bytearray([0xD1])
+    data.append(0x0F)
+    data.append(0x08)
+    data.append(0x08)
+    data.append(0x0F)
+    for i in range(8*15*2):
+        n = struct.pack(">f", np.random.random())
+        data.append(n[0])
+        data.append(n[1])
+        data.append(n[2])
+        data.append(n[3])
+
+    packet = JaevanPacket(
+        SYNC1, SYNC2, Destination.GR, FLOP_BENCH_COMMAND, data, 0, 0
+    )
+    checksum = JaevanProtocol.calculate_checksum(protocol, packet.data)
+    packet.checksumA = checksum.A
+    packet.checksumB = checksum.B
+    responses, _ = sendPacketPool(
+        [packet] * len(serialPorts), FLOP_BENCH_COMMAND
+    )
+
+    for port, response in zip(serialPorts, responses):
+        if response is None or len(response.data) != 5 or response.data[0] != 0xBA:
+            raise ValueError(f"Invalid flop benchmark response from {port.name}")
+        result = struct.unpack(">f", response.data[1:5])[0]
+        print(f"{port.name}: {result}")
 
 running = True
 
@@ -584,12 +585,16 @@ while running:
         print("   - scan -scans comports for possible nodes")
         print("   - Julia <real part of C> <imag part of C> <resolution> -starts a Julia set")
         print("   - Mandelbrot <resolution> -starts a centered Mandelbrot set")
+        print("   - Flopbench -runs a FLOP benchmark on all connected nodes")
+        print("   - Mergesort <count> -sorts <count> random numbers using the nodes")
         print()
     elif command == "scan":
         scanComports()
         print("Available Ports: ")
         for port in serialPorts:
             print("   - " + port.name)
+    elif command == "Flopbench":
+        runFlopBench()
     elif len(command.split(" ")) > 1:
         str = command.split(" ")
         if str[0].__contains__("Julia"):
@@ -616,6 +621,8 @@ while running:
                 startMandelbrot(resolution)
             else:
                 print("Aborted")
+        elif str[0] == "Mergesort":
+            startMergeSort(int(str[1]))
     else: 
         print(command + ": command not found")
         print("[Master Node]: type 'help' for a list of commands")
